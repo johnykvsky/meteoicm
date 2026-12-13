@@ -264,3 +264,9 @@ body {
     color: var(--muted);
     margin: 0 8px;
 }
+
+.app-version {
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--muted);
+}

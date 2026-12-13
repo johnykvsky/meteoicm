@@ -8,8 +8,31 @@
     galezow:     { label: 'Gałęzów',     lat: '54.4697', lon: '16.9242' },
     ustka:       { label: 'Ustka',       lat: '54.5805', lon: '16.8619' },
     poddabie:    { label: 'Poddąbie',    lat: '54.6186', lon: '16.9825' },
-    krakow:      { label: 'Kraków',      lat: '50.0647', lon: '19.9450' }
+    krakow:      { label: 'Kraków',      lat: '50.0647', lon: '19.9450' },
+    helsinki:    { label: 'Helsinki',    lat: '60.1699', lon: '24.9384' }
   };
+
+  var APP_VERSION = '0.0.3';
+
+  var MODEL_LABELS = {
+    um4_60: 'UM 4km (60h)',
+    um4_120: 'UM 4km (120h)'
+  };
+
+  // Horizontal canvas layout, shared by the renderer and hover hit-testing
+  var STEP_X = 7; // px per hour -> 413px plot width for 60h, 833px for 120h
+  var PAD_LEFT = 66;
+  var PAD_RIGHT = 66;
+
+  var FETCH_TIMEOUT_MS = 10000;
+
+  function isNum(v) {
+    return typeof v === 'number' && isFinite(v);
+  }
+
+  function fmtNum(v, digits) {
+    return isNum(v) ? v.toFixed(digits) : '—';
+  }
 
   var state = {
     city: 'czestochowa',
@@ -160,6 +183,15 @@
     badge.className = 'status-badge ' + (cls || '');
   }
 
+  function timeoutSignal(ms) {
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      return AbortSignal.timeout(ms);
+    }
+    var ctrl = new AbortController();
+    setTimeout(function () { ctrl.abort(); }, ms);
+    return ctrl.signal;
+  }
+
   async function fetchFromICM(model, lat, lon) {
     var url = 'https://devmgramapi.meteo.pl/meteorograms/' + model;
     var candidates = getLatestRunCandidates();
@@ -170,6 +202,7 @@
       try {
         var resp = await fetch(url, {
           method: 'POST',
+          signal: timeoutSignal(FETCH_TIMEOUT_MS),
           headers: {
             'Accept': 'application/json, text/plain, */*',
             'Content-Type': 'application/json'
@@ -188,19 +221,19 @@
           return { json: json, runTs: runTs };
         }
       } catch (err) {
-        lastErr = err;
+        lastErr = (err && (err.name === 'TimeoutError' || err.name === 'AbortError'))
+          ? new Error('przekroczono czas oczekiwania')
+          : err;
       }
     }
     throw lastErr || new Error('Brak odpowiedzi z API ICM');
   }
 
-  function getSampleData() {
-    return (window.SAMPLE_METEO_RESPONSE && window.SAMPLE_METEO_RESPONSE.data)
-      ? window.SAMPLE_METEO_RESPONSE
-      : null;
-  }
+  // Incremented on every load; responses from superseded loads are discarded
+  var loadSeq = 0;
 
   async function loadMeteo(cityKey, modelKey) {
+    var seq = ++loadSeq;
     if (cityKey) state.city = cityKey;
     if (modelKey) state.model = modelKey;
 
@@ -220,18 +253,11 @@
     setStatus('Pobieranie (' + state.model + ')...', 'loading');
     try {
       var res = await fetchFromICM(state.model, cityObj.lat, cityObj.lon);
+      if (seq !== loadSeq) return;
       applyResponse(res.json, 'API ICM (' + state.model + ')', 'ok');
     } catch (err) {
-      var fallbackJson = getSampleData();
-      if (fallbackJson) {
-        applyResponse(
-          fallbackJson,
-          'Tryb offline — pokazano dane przykładowe (' + (err && err.message ? err.message : 'błąd sieci') + ')',
-          'fallback'
-        );
-      } else {
-        setStatus('Błąd pobierania danych: ' + (err ? err.message : ''), 'fallback');
-      }
+      if (seq !== loadSeq) return;
+      setStatus('Błąd pobierania danych: ' + (err && err.message ? err.message : 'błąd sieci'), 'fallback');
     }
   }
 
@@ -310,6 +336,7 @@
   function applyResponse(raw, badgeText, badgeClass) {
     state.rawResponse = raw;
     state.parsed = parseMeteoResponse(raw);
+    state.parsed.model = state.model;
     state.hoverIndex = null;
 
     var fstartStr = state.parsed.fstart
@@ -333,13 +360,14 @@
     }
     var m = state.parsed;
     var wt = m.warsawTimes[idx];
-    var presVal = ((state.useSeaLevelPressure ? m.slpres_point[idx] : m.trpres_point[idx]) / 100).toFixed(1);
+    var presRaw = state.useSeaLevelPressure ? m.slpres_point[idx] : m.trpres_point[idx];
+    var presVal = isNum(presRaw) ? (presRaw / 100).toFixed(1) : '—';
 
     var timeStr = wt.dateLabel + ' ' + String(wt.hour).padStart(2, '0') + ':00 ' + wt.tzName;
-    var tempStr = 'Temperatura: ' + m.airtmp_point[idx].toFixed(1) + '°C (odczuwalna ' + m.wchill_point[idx].toFixed(1) + '°C)';
-    var pcpStr = 'Opady: ' + m.pcpttl_aver[idx].toFixed(2) + ' mm (max ' + m.pcpttl_max[idx].toFixed(2) + ' mm, ' + Math.round(m.pcpttlprob_point[idx]) + '%)';
-    var humPresStr = 'Wilgotność: ' + Math.round(m.realhum_aver[idx]) + '%<span class="readout-sep">|</span>Ciśnienie: ' + presVal + ' hPa';
-    var windStr = 'Wiatr: ' + m.wind_speed[idx].toFixed(1) + ' m/s (porywy ' + m.wind_gust[idx].toFixed(1) + ' m/s)';
+    var tempStr = 'Temperatura: ' + fmtNum(m.airtmp_point[idx], 1) + '°C (odczuwalna ' + fmtNum(m.wchill_point[idx], 1) + '°C)';
+    var pcpStr = 'Opady: ' + fmtNum(m.pcpttl_aver[idx], 2) + ' mm (max ' + fmtNum(m.pcpttl_max[idx], 2) + ' mm, ' + fmtNum(m.pcpttlprob_point[idx], 0) + '%)';
+    var humPresStr = 'Wilgotność: ' + fmtNum(m.realhum_aver[idx], 0) + '%<span class="readout-sep">|</span>Ciśnienie: ' + presVal + ' hPa';
+    var windStr = 'Wiatr: ' + fmtNum(m.wind_speed[idx], 1) + ' m/s (porywy ' + fmtNum(m.wind_gust[idx], 1) + ' m/s)';
 
     readout.innerHTML =
       '<div class="readout-time">' + timeStr + '</div>' +
@@ -376,6 +404,13 @@
     return 'rgb(70,235,20)';
   }
 
+  // Blend an 'rgb(r,g,b)' color toward the dark canvas background (#161b22) by amount 0..1
+  function dimColor(rgb, amount) {
+    var c = rgb.match(/\d+/g).map(Number);
+    var bg = [0x16, 0x1b, 0x22];
+    return 'rgb(' + c.map(function (v, k) { return Math.round(v + (bg[k] - v) * amount); }).join(',') + ')';
+  }
+
   function getWindFillColor(ms) {
     if (ms < 2.0) return '#00d5ff';
     if (ms < 3.5) return '#0092ff';
@@ -405,9 +440,9 @@
     var dpr = Math.max(window.devicePixelRatio || 1, 2);
 
     var N = m.count;
-    var stepX = 7; // 7px per hour -> 413px plot width for 60h, 833px for 120h
-    var padLeft = 66;
-    var padRight = 66;
+    var stepX = STEP_X;
+    var padLeft = PAD_LEFT;
+    var padRight = PAD_RIGHT;
     var plotW = (N - 1) * stepX;
     var totalW = padLeft + plotW + padRight;
     var totalH = 675;
@@ -429,6 +464,54 @@
 
     function xAt(i) {
       return padLeft + i * stepX;
+    }
+
+    // Stroke a series as a polyline, leaving gaps where values are missing
+    function strokeSeries(arr, yFn) {
+      ctx.beginPath();
+      var penDown = false;
+      for (var i = 0; i < N; i++) {
+        if (!isNum(arr[i])) { penDown = false; continue; }
+        var x = xAt(i), y = yFn(arr[i]);
+        if (penDown) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        penDown = true;
+      }
+      ctx.stroke();
+    }
+
+    // Fill the band between hi[] and lo[], one polygon per run of complete data
+    function fillBand(hi, lo, yFn) {
+      var i = 0;
+      while (i < N) {
+        while (i < N && !(isNum(hi[i]) && isNum(lo[i]))) i++;
+        var start = i;
+        while (i < N && isNum(hi[i]) && isNum(lo[i])) i++;
+        var end = i - 1;
+        if (end < start) continue;
+        ctx.beginPath();
+        for (var a = start; a <= end; a++) {
+          if (a === start) ctx.moveTo(xAt(a), yFn(hi[a])); else ctx.lineTo(xAt(a), yFn(hi[a]));
+        }
+        for (var b = end; b >= start; b--) {
+          ctx.lineTo(xAt(b), yFn(lo[b]));
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // Min/max of the numeric values only, with a fallback when none exist
+    function rangeOf(arrays, fallbackMin, fallbackMax) {
+      var lo = Infinity, hi = -Infinity;
+      for (var a = 0; a < arrays.length; a++) {
+        for (var i = 0; i < arrays[a].length; i++) {
+          var v = arrays[a][i];
+          if (!isNum(v)) continue;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+      return lo === Infinity ? { min: fallbackMin, max: fallbackMax } : { min: lo, max: hi };
     }
 
     // Panel vertical layout matching old-meteo.jpg
@@ -459,7 +542,8 @@
     ctx.fillText('(x=' + m.point.col + ', y=' + m.point.row + ')', padLeft + plotW / 2, 17);
 
     ctx.textAlign = 'right';
-    ctx.fillText('model: UM 4km (' + N + 'h)', totalW - 8, 4);
+    var modelKey = m.model || state.model;
+    ctx.fillText('model: ' + (MODEL_LABELS[modelKey] || modelKey), totalW - 8, 4);
     if (m.fstart) {
       ctx.fillText('start: ' + m.fstart.slice(0, 16).replace('T', ' ') + ' UTC', totalW - 8, 17);
     }
@@ -513,7 +597,7 @@
             : (m.isNight[i] ? '#71b0df' : '#85c8f2');
         } else {
           ctx.fillStyle = isDark
-            ? (m.isNight[i] ? '#21262d' : '#161b22')
+            ? (m.isNight[i] ? '#11151b' : '#1f252d')
             : (m.isNight[i] ? '#dddddd' : '#ffffff');
         }
         ctx.fillRect(x0, p.top, x1 - x0, p.h);
@@ -586,17 +670,12 @@
     var pTemp = panels.temp;
     drawPanelBase(pTemp, false);
 
-    var allTemps = [];
-    for (var i = 0; i < N; i++) {
-      if (m.airtmp_max[i] !== null) allTemps.push(m.airtmp_max[i]);
-      if (m.airtmp_min[i] !== null) allTemps.push(m.airtmp_min[i]);
-      if (m.grdtmp_max[i] !== null) allTemps.push(m.grdtmp_max[i]);
-      if (m.grdtmp_min[i] !== null) allTemps.push(m.grdtmp_min[i]);
-      if (m.wchill_min[i] !== null) allTemps.push(m.wchill_min[i]);
-      if (m.dwptmp_point[i] !== null) allTemps.push(m.dwptmp_point[i]);
-    }
-    var tMin = Math.floor((Math.min.apply(null, allTemps) - 1) / 5) * 5;
-    var tMax = Math.ceil((Math.max.apply(null, allTemps) + 1) / 5) * 5;
+    var tRange = rangeOf([
+      m.airtmp_max, m.airtmp_min, m.airtmp_point, m.grdtmp_max, m.grdtmp_min,
+      m.wchill_min, m.wchill_max, m.wchill_point, m.dwptmp_point
+    ], 0, 15);
+    var tMin = Math.floor((tRange.min - 1) / 5) * 5;
+    var tMax = Math.ceil((tRange.max + 1) / 5) * 5;
     if (tMax - tMin < 15) tMax = tMin + 15;
 
     function yTemp(val) {
@@ -610,34 +689,17 @@
     ctx.clip();
 
     ctx.fillStyle = isDark ? 'rgba(56, 139, 253, 0.3)' : 'rgba(135, 195, 255, 0.55)';
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yTemp(m.wchill_max[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    for (var i = N - 1; i >= 0; i--) {
-      ctx.lineTo(xAt(i), yTemp(m.wchill_min[i]));
-    }
-    ctx.closePath();
-    ctx.fill();
+    fillBand(m.wchill_max, m.wchill_min, yTemp);
 
     // Shaded band: airtmp_min .. airtmp_max
     ctx.fillStyle = isDark ? 'rgba(248, 81, 73, 0.25)' : 'rgba(255, 165, 180, 0.55)';
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yTemp(m.airtmp_max[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    for (var i = N - 1; i >= 0; i--) {
-      ctx.lineTo(xAt(i), yTemp(m.airtmp_min[i]));
-    }
-    ctx.closePath();
-    ctx.fill();
+    fillBand(m.airtmp_max, m.airtmp_min, yTemp);
 
     // Ground temp vertical min-max sticks (grdtmp_min .. grdtmp_max)
     ctx.strokeStyle = isDark ? '#f85149' : '#902020';
     ctx.lineWidth = 1;
     for (var i = 0; i < N; i++) {
+      if (!isNum(m.grdtmp_min[i]) || !isNum(m.grdtmp_max[i])) continue;
       var x = Math.round(xAt(i)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(x, yTemp(m.grdtmp_min[i]));
@@ -648,6 +710,7 @@
     // Dew point (dwptmp_point) purple dots
     ctx.fillStyle = isDark ? '#bc8cff' : '#4b3898';
     for (var i = 0; i < N; i++) {
+      if (!isNum(m.dwptmp_point[i])) continue;
       ctx.beginPath();
       ctx.arc(xAt(i), yTemp(m.dwptmp_point[i]), 1.7, 0, Math.PI * 2);
       ctx.fill();
@@ -656,22 +719,12 @@
     // Wind chill (wchill_point) solid blue curve
     ctx.strokeStyle = isDark ? '#58a6ff' : '#0000d8';
     ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yTemp(m.wchill_point[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.wchill_point, yTemp);
 
     // Air temperature (airtmp_point) solid red curve
     ctx.strokeStyle = isDark ? '#ff5555' : '#e60000';
     ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yTemp(m.airtmp_point[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.airtmp_point, yTemp);
     ctx.restore();
 
     var tempStep = (tMax - tMin) > 25 ? 10 : 5;
@@ -698,8 +751,8 @@
     var pPrecip = panels.precip;
     drawPanelBase(pPrecip, false);
 
-    var maxPcp = Math.max(5, Math.ceil(Math.max.apply(null, m.pcpttl_max.concat([5]))));
-    var minHum = Math.min.apply(null, m.realhum_aver);
+    var maxPcp = Math.max(5, Math.ceil(rangeOf([m.pcpttl_max], 0, 5).max));
+    var minHum = rangeOf([m.realhum_aver], 100, 100).min;
     var humFloor = minHum < 50 ? 0 : 50;
 
     function yPcp(val) {
@@ -744,12 +797,7 @@
     // Relative humidity curve (realhum_aver)
     ctx.strokeStyle = isDark ? '#f0883e' : '#c85214';
     ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yHum(m.realhum_aver[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.realhum_aver, yHum);
 
     // Optional precipitation probability numbers (%) along bottom of Panel 2
     if (state.showPrecipProb) {
@@ -795,9 +843,10 @@
     drawPanelBase(pPres, false);
 
     var rawPres = state.useSeaLevelPressure ? m.slpres_point : m.trpres_point;
-    var presHpa = rawPres.map(function (v) { return v / 100; });
-    var pMin = Math.floor((Math.min.apply(null, presHpa) - 1) / 5) * 5;
-    var pMax = Math.ceil((Math.max.apply(null, presHpa) + 1) / 5) * 5;
+    var presHpa = rawPres.map(function (v) { return isNum(v) ? v / 100 : null; });
+    var pRange = rangeOf([presHpa], 1003, 1023);
+    var pMin = Math.floor((pRange.min - 1) / 5) * 5;
+    var pMax = Math.ceil((pRange.max + 1) / 5) * 5;
     if (pMax - pMin < 20) {
       var mid = Math.round((pMin + pMax) / 10) * 10;
       pMin = mid - 10;
@@ -815,9 +864,12 @@
 
     // Colored hourly polygon strips under pressure curve
     for (var i = 0; i < N - 1; i++) {
+      if (!isNum(presHpa[i]) || !isNum(presHpa[i + 1])) continue;
       var x0 = xAt(i), x1 = xAt(i + 1);
       var y0 = yPres(presHpa[i]), y1 = yPres(presHpa[i + 1]);
-      ctx.fillStyle = getPressureColor((presHpa[i] + presHpa[i + 1]) / 2);
+      ctx.fillStyle = isDark
+        ? dimColor(getPressureColor((presHpa[i] + presHpa[i + 1]) / 2), 0.3)
+        : getPressureColor((presHpa[i] + presHpa[i + 1]) / 2);
       ctx.beginPath();
       ctx.moveTo(x0, pPres.top + pPres.h);
       ctx.lineTo(x0, y0);
@@ -829,12 +881,7 @@
 
     ctx.strokeStyle = isDark ? '#ffffff' : '#000000';
     ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yPres(presHpa[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(presHpa, yPres);
     ctx.restore();
 
     var presStep = (pMax - pMin) > 25 ? 10 : 5;
@@ -862,7 +909,7 @@
     var pWind = panels.wind;
     drawPanelBase(pWind, false);
 
-    var maxGust = Math.max.apply(null, m.wind_gust.concat(m.wind_speed).concat([14]));
+    var maxGust = Math.max(14, rangeOf([m.wind_gust, m.wind_speed], 0, 14).max);
     var wMax = Math.ceil(maxGust / 5) * 5;
     if (wMax < 15) wMax = 15;
 
@@ -877,6 +924,7 @@
 
     // Mean wind speed colored strips
     for (var i = 0; i < N - 1; i++) {
+      if (!isNum(m.wind_speed[i]) || !isNum(m.wind_speed[i + 1])) continue;
       var x0 = xAt(i), x1 = xAt(i + 1);
       var y0 = yWind(m.wind_speed[i]), y1 = yWind(m.wind_speed[i + 1]);
       ctx.fillStyle = getWindFillColor((m.wind_speed[i] + m.wind_speed[i + 1]) / 2);
@@ -892,18 +940,13 @@
     // Mean wind top contour
     ctx.strokeStyle = isDark ? '#58a6ff' : '#000090';
     ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yWind(m.wind_speed[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.wind_speed, yWind);
 
     // Max gusts as horizontal red dashes (old-meteo.jpg style)
     ctx.strokeStyle = isDark ? '#ff7b72' : '#d81818';
     ctx.lineWidth = 1.4;
     for (var i = 0; i < N; i++) {
-      if (m.wind_gust[i] !== null) {
+      if (isNum(m.wind_gust[i])) {
         var gx = xAt(i);
         var gy = Math.round(yWind(m.wind_gust[i])) + 0.5;
         ctx.beginPath();
@@ -953,7 +996,7 @@
 
     for (var i = 0; i < N; i++) {
       var deg = m.wind_dir[i];
-      if (deg === null || isNaN(deg)) continue;
+      if (!isNum(deg)) continue;
       var ax = xAt(i);
       // Meteorological direction is where wind blows FROM (0° = North -> blows South)
       var blowToRad = ((deg + 180) * Math.PI) / 180;
@@ -967,7 +1010,8 @@
       ctx.moveTo(0, -7);
       ctx.lineTo(0, 6);
       ctx.stroke();
-      // Arrowhead at (0, -7) pointing up in rotated coords (Wait: at deg=0 (North), blowToRad=180°, so (0, -7) in rotated coords points DOWN (South)!)
+      // Arrowhead at the (0, -8) end: after rotating by deg+180, it points where the wind blows TO
+      // (e.g. deg=0, a northerly wind, gives an arrow pointing down/south)
       ctx.beginPath();
       ctx.moveTo(0, -8);
       ctx.lineTo(-2.3, -3.5);
@@ -1017,7 +1061,7 @@
       ctx.lineWidth = 0.6;
       for (var i = 0; i < N; i++) {
         var val = lvl.data[i];
-        if (val !== null && val >= 0 && val <= 20) {
+        if (isNum(val) && val >= 0 && val <= 20) {
           var cx = xAt(i), cy = yCloudKm(val);
           ctx.beginPath();
           ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
@@ -1031,7 +1075,7 @@
     ctx.fillStyle = isDark ? '#ff7b72' : '#8b2500';
     for (var i = 0; i < N; i++) {
       var ct = m.cldtop[i];
-      if (ct !== null && ct >= 0 && ct <= 20) {
+      if (isNum(ct) && ct >= 0 && ct <= 20) {
         ctx.beginPath();
         ctx.arc(xAt(i), yCloudKm(ct), 2.2, 0, Math.PI * 2);
         ctx.fill();
@@ -1041,13 +1085,7 @@
     // Minimum visibility (visibl_min in m -> km) orange curve
     ctx.strokeStyle = isDark ? '#f0883e' : '#df7d00';
     ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var vKm = (m.visibl_min[i] || 0) / 1000;
-      var x = xAt(i), y = yVisKm(vKm);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.visibl_min, function (meters) { return yVisKm(meters / 1000); });
     ctx.restore();
 
     ctx.font = '10px ' + MONO_FONT;
@@ -1082,79 +1120,40 @@
     ctx.rect(padLeft, pCloudC.top, plotW, pCloudC.h);
     ctx.clip();
 
+    var zeros = new Array(N).fill(0);
+
     // Total cloud cover filled dark grey area (cldtot_aver)
     ctx.fillStyle = '#484848';
-    ctx.beginPath();
-    ctx.moveTo(padLeft, pCloudC.top + pCloudC.h);
-    for (var i = 0; i < N; i++) {
-      ctx.lineTo(xAt(i), yFrac(m.cldtot_aver[i]));
-    }
-    ctx.lineTo(padLeft + plotW, pCloudC.top + pCloudC.h);
-    ctx.closePath();
-    ctx.fill();
+    fillBand(m.cldtot_aver, zeros, yFrac);
 
     // High clouds filled white/light area where higher than low/med
     ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-    ctx.beginPath();
-    ctx.moveTo(padLeft, pCloudC.top + pCloudC.h);
-    for (var i = 0; i < N; i++) {
-      ctx.lineTo(xAt(i), yFrac(m.cldhigh_aver[i]));
-    }
-    ctx.lineTo(padLeft + plotW, pCloudC.top + pCloudC.h);
-    ctx.closePath();
-    ctx.fill();
+    fillBand(m.cldhigh_aver, zeros, yFrac);
 
     // Medium clouds medium-grey area
     ctx.fillStyle = 'rgba(135, 135, 135, 0.85)';
-    ctx.beginPath();
-    ctx.moveTo(padLeft, pCloudC.top + pCloudC.h);
-    for (var i = 0; i < N; i++) {
-      ctx.lineTo(xAt(i), yFrac(m.cldmed_aver[i]));
-    }
-    ctx.lineTo(padLeft + plotW, pCloudC.top + pCloudC.h);
-    ctx.closePath();
-    ctx.fill();
+    fillBand(m.cldmed_aver, zeros, yFrac);
 
     // Low clouds dark-grey area
     ctx.fillStyle = 'rgba(72, 72, 72, 0.92)';
-    ctx.beginPath();
-    ctx.moveTo(padLeft, pCloudC.top + pCloudC.h);
-    for (var i = 0; i < N; i++) {
-      ctx.lineTo(xAt(i), yFrac(m.cldlow_aver[i]));
-    }
-    ctx.lineTo(padLeft + plotW, pCloudC.top + pCloudC.h);
-    ctx.closePath();
-    ctx.fill();
+    fillBand(m.cldlow_aver, zeros, yFrac);
 
     // Contour line for medium clouds (white)
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yFrac(m.cldmed_aver[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.cldmed_aver, yFrac);
 
     // Contour line for high clouds (light grey)
     ctx.strokeStyle = '#b8b8b8';
     ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = yFrac(m.cldhigh_aver[i]);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.cldhigh_aver, yFrac);
 
     // Very low clouds (cldvlow_aver) top inverted brown-red line (as in ICM UM4)
     ctx.strokeStyle = isDark ? '#ff7b72' : '#b43c14';
     ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    for (var i = 0; i < N; i++) {
-      var x = xAt(i), y = pCloudC.top + pCloudC.h * (m.cldvlow_aver[i] || 0);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokeSeries(m.cldvlow_aver, function (f) {
+      return pCloudC.top + pCloudC.h * Math.max(0, Math.min(1, f));
+    });
 
     // Fog vertical yellow bars with horizontal black hatching (old-meteo.jpg style)
     for (var i = 0; i < N; i++) {
@@ -1240,7 +1239,7 @@
     ctx.fillText('meteo@icm.edu.pl', 12, totalH - 16);
     ctx.textAlign = 'right';
     ctx.fillStyle = isDark ? '#8b949e' : '#000080';
-    ctx.fillText('© 2007-2026 ICM, Uniwersytet Warszawski', totalW - 12, totalH - 16);
+    ctx.fillText('© 2007-' + new Date().getFullYear() + ' ICM, Uniwersytet Warszawski', totalW - 12, totalH - 16);
 
     // =========================================================================
     // HOVER CROSSHAIR
@@ -1338,29 +1337,38 @@
 
     var canvas = document.getElementById('meteogramCanvas');
     if (canvas) {
+      var setHover = function (idx) {
+        if (idx === state.hoverIndex) return; // nothing changed: skip the redraw
+        state.hoverIndex = idx;
+        renderMeteogram();
+        updateReadout(idx !== null ? idx : 0);
+      };
+
+      var indexAtClientX = function (clientX) {
+        var x = clientX - canvas.getBoundingClientRect().left;
+        var idx = Math.round((x - PAD_LEFT) / STEP_X);
+        return (idx < 0 || idx >= state.parsed.count) ? null : idx;
+      };
+
       canvas.addEventListener('mousemove', function (e) {
         if (!state.parsed) return;
-        var rect = canvas.getBoundingClientRect();
-        var x = e.clientX - rect.left;
-        var idx = Math.round((x - 66) / 7);
-        if (idx < 0 || idx >= state.parsed.count) {
-          state.hoverIndex = null;
-          renderMeteogram();
-          updateReadout(0);
-          return;
-        }
-        if (state.hoverIndex !== idx) {
-          state.hoverIndex = idx;
-          renderMeteogram();
-          updateReadout(idx);
-        }
+        setHover(indexAtClientX(e.clientX));
       });
 
       canvas.addEventListener('mouseleave', function () {
-        state.hoverIndex = null;
-        renderMeteogram();
-        updateReadout(0);
+        if (!state.parsed) return;
+        setHover(null);
       });
+
+      // Touch: tap or drag to pick an hour. Passive, so horizontal scrolling still works.
+      // The selection stays after the finger lifts, so the readout remains readable.
+      var onTouch = function (e) {
+        if (!state.parsed || !e.touches || e.touches.length === 0) return;
+        var idx = indexAtClientX(e.touches[0].clientX);
+        if (idx !== null) setHover(idx);
+      };
+      canvas.addEventListener('touchstart', onTouch, { passive: true });
+      canvas.addEventListener('touchmove', onTouch, { passive: true });
     }
 
     window.addEventListener('resize', function () {
@@ -1369,6 +1377,7 @@
   }
 
   var ICMMeteo = {
+    APP_VERSION: APP_VERSION,
     CITIES: CITIES,
     state: state,
     getWarsawInfo: getWarsawInfo,
@@ -1396,6 +1405,8 @@
 
   if (typeof document !== 'undefined') {
     document.addEventListener('DOMContentLoaded', function () {
+      var versionEl = document.getElementById('appVersion');
+      if (versionEl) versionEl.textContent = 'v' + APP_VERSION;
       setupInteractions();
       loadMeteo('czestochowa', 'um4_60');
     });

@@ -58,6 +58,7 @@ it('js/scripts.js loads and exports ICMMeteo', () => {
   assert.ok(ICMMeteo, 'ICMMeteo object should be exported');
   assert.strictEqual(typeof ICMMeteo.parseMeteoResponse, 'function');
   assert.strictEqual(typeof ICMMeteo.renderMeteogram, 'function');
+  assert.strictEqual(ICMMeteo.APP_VERSION, '0.0.3');
 });
 
 // --- 2. Verify sample_response structure and completeness ---
